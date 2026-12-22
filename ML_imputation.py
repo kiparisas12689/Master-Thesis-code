@@ -1,9 +1,3 @@
-"""
-LHMT 27 stočių (2016-10-01 iki 2026-09-30) galutinis imputavimo ir sujungimo konvejeris.
-Apima sniego dangos storį (Snow Depth), fizinius apribojimus, erdvinį ML (<= 15%),
-ERA5 reanalizę (> 15%) ir sugeneruoja 100% pilnus failus su duomenų kilmės žymomis.
-"""
-
 from pathlib import Path
 import unicodedata
 import warnings
