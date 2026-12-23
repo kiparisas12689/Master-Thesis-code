@@ -12,6 +12,7 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 
 BASE_DIR = Path(r"D:\Pycharm projektai\magistras_duomenys\lhmt_data")
 PROCESSED_DIR = BASE_DIR / "processed"
+ERA5_CACHE_DIR = BASE_DIR / "era5_cache"
 INPUT_PATTERN = "lhmt_daily_*.csv"
 
 OUTPUT_DIR = PROCESSED_DIR / "lhmt_27stations_final_completed"
@@ -101,59 +102,66 @@ def apply_physical_constraints(col, values, temp_values=None, dates=None):
 
     return out
 
-def fetch_lhmt_station_coords():
-    url = "https://api.meteo.lt/v1/stations"
-    coords = {}
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "MasterThesisFinal"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            for st in data:
-                code = str(st.get("code", "")).lower().strip()
-                c = st.get("coordinates", {})
-                lat, lon = c.get("latitude"), c.get("longitude")
-                if lat and lon:
-                    coords[code] = (float(lat), float(lon))
-    except Exception:
-        pass
-    return coords
+def load_era5_cache(station_name):
 
-def fetch_era5_backup(lat, lon, start_date, end_date):
-    url = (
-        f"https://archive-api.open-meteo.com/v1/era5?"
-        f"latitude={lat:.4f}&longitude={lon:.4f}&"
-        f"start_date={start_date}&end_date={end_date}&"
-        f"daily=temperature_2m_mean,precipitation_sum,snowfall_sum,"
-        f"wind_speed_10m_mean,wind_speed_10m_max,wind_direction_10m_dominant,"
-        f"relative_humidity_2m_mean,surface_pressure_mean,cloud_cover_mean&"
-        f"timezone=UTC"
-    )
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ThesisPipeline/Final"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            df_era5 = pd.DataFrame(data.get("daily", {}))
-            if df_era5.empty:
-                return None
-            df_era5["time"] = pd.to_datetime(df_era5["time"])
-            return df_era5.rename(columns={
-                "time": "date",
-                "temperature_2m_mean": "Temperature",
-                "precipitation_sum": "Precipitation",
-                "wind_speed_10m_mean": "Wind Speed",
-                "wind_speed_10m_max": "Wind Gust",
-                "wind_direction_10m_dominant": "Wind Direction",
-                "relative_humidity_2m_mean": "Relative Humidity",
-                "surface_pressure_mean": "Sea Level Pressure",
-                "cloud_cover_mean": "Cloud Cover"
-            }).set_index("date")
-        except Exception:
-            time.sleep(5 * (attempt + 1))
-    return None
+    """
+    Load previously downloaded ERA5 data from local CSV.
+    No API requests are performed.
+    """
+
+    cache_file = ERA5_CACHE_DIR / f"era5_{station_name}.csv"
+
+    if not cache_file.exists():
+
+        print(
+            f"[WARNING] ERA5 cache missing: {station_name}"
+        )
+
+        return None
+
+    try:
+
+        df = pd.read_csv(
+            cache_file,
+            parse_dates=["date"]
+        )
+
+        if df.empty:
+            print(f"[WARNING] Empty ERA5 file: {station_name}")
+            return None
+
+        df = df.set_index("date")
+
+        df.index = pd.to_datetime(df.index).normalize()
+
+        df = df[~df.index.duplicated(keep="first")]
+
+        # Align ERA5 with the complete project date range
+        full_dates = pd.date_range(
+            START_DATE,
+            END_DATE,
+            freq="D"
+        )
+
+        df = df.reindex(full_dates)
+
+        print(
+            f"[ERA5 CACHE LOADED] {station_name:<12} "
+            f"{len(df)} days"
+        )
+
+        return df
+
+    except Exception as e:
+
+        print(
+            f"[WARNING] Could not read ERA5 cache "
+            f"for {station_name}: {e}"
+        )
+
+        return None
 
 def fill_with_spatial_ml(st_name, col, series, spatial_views, is_dir=False):
-    """Užpildo <=15% spragas naudojant kaimyninių stočių HistGBM."""
     if col not in spatial_views or spatial_views[col].shape[1] <= 1:
         return series.interpolate(method="time").ffill().bfill()
 
@@ -191,10 +199,7 @@ def main():
 
     files = sorted(PROCESSED_DIR.glob(INPUT_PATTERN))
     full_dates = pd.date_range(START_DATE, END_DATE, freq="D")
-    coords_dict = fetch_lhmt_station_coords()
-
     raw_stations = {}
-    station_coords = {}
 
     for f in files:
         key = match_target_station(f.stem)
@@ -212,13 +217,6 @@ def main():
 
         raw_stations[key] = std_df.reindex(full_dates)
 
-        for api_c, (lat, lon) in coords_dict.items():
-            if TARGET_27_STATIONS[key] in api_c or key in api_c:
-                station_coords[key] = (lat, lon)
-                break
-        if key not in station_coords:
-            station_coords[key] = (55.0, 24.0)
-
     all_vars = list(COLUMN_SYNONYMS.keys())
     spatial_views = {}
     for var in all_vars:
@@ -228,11 +226,11 @@ def main():
     provenance_summary = []
 
     for st_name, df_raw in raw_stations.items():
-        print(f"\n>>> Vykdoma stotis: {st_name.upper()}")
-        lat, lon = station_coords[st_name]
         
-        df_era5 = fetch_era5_backup(lat, lon, START_DATE, END_DATE)
-        final_df = pd.DataFrame(index=full_dates)
+    # Load previously downloaded ERA5 data
+    df_era5 = load_era5_cache(st_name)
+
+    final_df = pd.DataFrame(index=full_dates)
 
         temp_series = df_raw.get("Temperature", pd.Series(dtype=float))
 
